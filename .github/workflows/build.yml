@@ -4,28 +4,55 @@ on:
   workflow_dispatch:
     inputs:
       use_upx:
-        description: '启用 UPX 极限压缩（取消勾选则保留未压缩原版）'
+        description: '启用 UPX 压缩（放 /tmp 运行请保持取消勾选；放闪存 /overlay 再勾选）'
         type: boolean
         default: false
+      xfrpc_tls:
+        description: 'xfrpc 编译模式（notls-hybrid 半静态 ~160K；notls-static 全静态 ~300K；slim 全静态 TLS ~850K；alpine 最快 ~4.5M）'
+        type: choice
+        default: notls-hybrid
+        options:
+          - notls-hybrid
+          - notls-static
+          - slim
+          - alpine
+      xfrpc_ref:
+        description: 'xfrpc 版本 Tag（默认锁定已验证的 5.11.1004；填 latest 自动拉取最新 Release）'
+        type: string
+        default: '5.11.1004'
+      xfrpc_4k_page:
+        description: '启用 xfrpc 4096 (4 KB) 页对齐（去除 ARM64 默认 64 KB 段填充，仅适用于 4 KB 页内核的路由器）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      USE_UPX: ${{ inputs.use_upx }}
+      XFRPC_TLS: ${{ inputs.xfrpc_tls }}
+      XFRPC_REF: ${{ inputs.xfrpc_ref }}
+      XFRPC_4K_PAGE: ${{ inputs.xfrpc_4k_page }}
+
     steps:
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: 'stable'
+          cache: false
 
-      - name: Install Latest UPX
+      - name: Install Optional UPX (arm64)
         if: ${{ inputs.use_upx }}
         run: |
           UPX_TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/upx/upx/releases/latest | jq -r .tag_name)
           UPX_VER=${UPX_TAG#v}
-          curl -fsSL "https://github.com/upx/upx/releases/download/${UPX_TAG}/upx-${UPX_VER}-amd64_linux.tar.xz" | tar -xJ
-          sudo mv "upx-${UPX_VER}-amd64_linux/upx" /usr/local/bin/upx
+          curl -fsSL "https://github.com/upx/upx/releases/download/${UPX_TAG}/upx-${UPX_VER}-arm64_linux.tar.xz" | tar -xJ
+          sudo mv "upx-${UPX_VER}-arm64_linux/upx" /usr/local/bin/upx
           upx --version
 
       - name: Build Xray (arm64)
@@ -35,50 +62,822 @@ jobs:
           echo "Building Xray ${TAG}..."
           git clone --depth 1 --branch "${TAG}" https://github.com/XTLS/Xray-core.git
           cd Xray-core
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOTOOLCHAIN=auto \
-            go build -trimpath -ldflags="-s -w -buildid=" -o ../out/xray ./main
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0,crypto GOTOOLCHAIN=auto \
+            go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -buildid= -X github.com/xtls/xray-core/core.build=${TAG}" \
+            -o ../out/xray ./main
 
       - name: Build frpc (arm64, no-web)
         run: |
           TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/fatedier/frp/releases/latest | jq -r .tag_name)
+          VER=${TAG#v}
           echo "Building frpc ${TAG}..."
           git clone --depth 1 --branch "${TAG}" https://github.com/fatedier/frp.git
           cd frp
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOTOOLCHAIN=auto \
-            go build -trimpath -tags "frpc,noweb" -ldflags="-s -w -buildid=" -o ../out/frpc ./cmd/frpc
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0,crypto GOTOOLCHAIN=auto \
+            go build -trimpath -buildvcs=false -tags "frpc,noweb" \
+            -ldflags="-s -w -buildid= -X github.com/fatedier/frp/pkg/util/version.version=${VER}" \
+            -o ../out/frpc ./cmd/frpc
+
+      - name: Build xfrpc (arm64, musl)
+        run: |
+          mkdir -p out
+          if [ -z "${XFRPC_REF}" ] || [ "${XFRPC_REF}" = "latest" ]; then
+            TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/liudf0716/xfrpc/releases/latest | jq -r .tag_name)
+            if [ -z "${TAG}" ] || [ "${TAG}" = "null" ]; then
+              TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/liudf0716/xfrpc/tags | jq -r '.[0].name')
+            fi
+          else
+            TAG="${XFRPC_REF}"
+          fi
+          echo "Building xfrpc ${TAG} (Mode: ${XFRPC_TLS}, 4K page: ${XFRPC_4K_PAGE})..."
+
+          docker run --rm -i \
+            -v "${PWD}/out:/out" \
+            -e XFRPC_TAG="${TAG}" \
+            -e XFRPC_TLS="${XFRPC_TLS}" \
+            -e XFRPC_4K_PAGE="${XFRPC_4K_PAGE}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            alpine:3.24 sh -eux << 'DOCKER_EOF'
+              apk add --no-cache build-base cmake pkgconfig git linux-headers
+
+              CFLAGS_OPT="-Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -fmerge-all-constants -fno-ident -flto=auto -ffat-lto-objects -march=armv8-a+crc+crypto -mtune=cortex-a53"
+              COMPAT_CFLAGS="-std=gnu17 -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes"
+              PAGE_LDFLAGS=""
+              if [ "${XFRPC_4K_PAGE}" = "true" ]; then
+                PAGE_LDFLAGS="-Wl,-z,max-page-size=4096 -Wl,-z,noseparate-code"
+              fi
+
+              # 1. 准备 libjson-c（notls-hybrid 直接动态链接系统 libjson-c.so.5；其余全静态模式从源码编 libjson-c.a）
+              if [ "${XFRPC_TLS}" = "notls-hybrid" ]; then
+                apk add --no-cache json-c-dev
+              else
+                git clone --depth 1 --branch json-c-0.18-20240915 https://github.com/json-c/json-c.git /tmp/json-c
+                cmake -S /tmp/json-c -B /tmp/json-c/build \
+                  -DCMAKE_BUILD_TYPE=MinSizeRel \
+                  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                  -DCMAKE_INSTALL_PREFIX=/usr \
+                  -DCMAKE_INSTALL_LIBDIR=lib \
+                  -DCMAKE_C_FLAGS="${CFLAGS_OPT}" \
+                  -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
+                  -DBUILD_SHARED_LIBS=OFF \
+                  -DBUILD_STATIC_LIBS=ON \
+                  -DBUILD_TESTING=OFF \
+                  -DBUILD_APPS=OFF \
+                  -DDISABLE_WERROR=ON \
+                  -DDISABLE_EXTRA_LIBS=ON
+                cmake --build /tmp/json-c/build -j"$(nproc)"
+                cmake --install /tmp/json-c/build
+              fi
+
+              # 2. 按模式准备 libevent / OpenSSL / zlib
+              if [ "${XFRPC_TLS}" = "notls-hybrid" ] || [ "${XFRPC_TLS}" = "notls-static" ]; then
+                git clone --depth 1 --branch release-2.1.12-stable https://github.com/libevent/libevent.git /tmp/libevent
+                cmake -S /tmp/libevent -B /tmp/libevent/build \
+                  -DCMAKE_BUILD_TYPE=MinSizeRel \
+                  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                  -DCMAKE_INSTALL_PREFIX=/usr \
+                  -DCMAKE_INSTALL_LIBDIR=lib \
+                  -DCMAKE_C_FLAGS="${CFLAGS_OPT} ${COMPAT_CFLAGS}" \
+                  -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
+                  -DEVENT__LIBRARY_TYPE=STATIC \
+                  -DEVENT__DISABLE_OPENSSL=ON \
+                  -DEVENT__DISABLE_DEBUG_MODE=ON \
+                  -DEVENT__DISABLE_TESTS=ON \
+                  -DEVENT__DISABLE_REGRESS=ON \
+                  -DEVENT__DISABLE_SAMPLES=ON \
+                  -DEVENT__DISABLE_BENCHMARK=ON
+                cmake --build /tmp/libevent/build -j"$(nproc)"
+                cmake --install /tmp/libevent/build
+              elif [ "${XFRPC_TLS}" = "slim" ]; then
+                apk add --no-cache perl zlib-dev zlib-static
+
+                git clone --depth 1 --branch OpenSSL_1_1_1w https://github.com/openssl/openssl.git /tmp/openssl
+                cd /tmp/openssl
+                ./Configure linux-aarch64 \
+                  --prefix=/usr \
+                  --libdir=lib \
+                  --openssldir=/etc/ssl \
+                  no-shared no-dso no-engine no-async no-tests no-ui-console no-err \
+                  no-deprecated no-autoalginit no-autoerrinit \
+                  no-ssl3 no-ssl3-method no-tls1 no-tls1-method no-tls1_1 no-tls1_1-method \
+                  no-chacha no-poly1305 \
+                  no-aria no-bf no-blake2 no-camellia no-cast no-cmac no-cms no-comp \
+                  no-ct no-des no-dh no-dsa no-dtls no-ec2m no-filenames no-gost \
+                  no-heartbeats no-idea no-md2 no-md4 no-mdc2 no-multiblock \
+                  no-nextprotoneg no-ocb no-ocsp no-psk no-rc2 no-rc4 no-rc5 no-rdrand \
+                  no-rfc3779 no-rmd160 no-scrypt no-seed no-siphash no-sm2 no-sm3 \
+                  no-sm4 no-srp no-srtp no-ts no-whirlpool \
+                  ${CFLAGS_OPT} ${COMPAT_CFLAGS}
+
+                sed -i "s/-O3/-Os/g; s/-DECP_NISTZ256_ASM//g" Makefile
+                grep -q -- "-ffunction-sections" Makefile
+
+                sed -i "/ecx448_/d; /ed448_/d" crypto/asn1/ameth_lib.c crypto/evp/pmeth_lib.c
+                sed -i "/EVP_sha3_/d; /EVP_shake/d; /EVP_sha512_/d" crypto/evp/c_alld.c
+                sed -i "/_cbc_hmac_/d; /_ccm/d; /_xts/d; /_wrap/d; /_cfb1(/d; /_cfb8(/d; /_ofb/d; /_ecb/d; /aes_192/d" crypto/evp/c_allc.c
+
+                make -j"$(nproc)" build_libs
+                make install_dev
+
+                git clone --depth 1 --branch release-2.1.12-stable https://github.com/libevent/libevent.git /tmp/libevent
+                cmake -S /tmp/libevent -B /tmp/libevent/build \
+                  -DCMAKE_BUILD_TYPE=MinSizeRel \
+                  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                  -DCMAKE_INSTALL_PREFIX=/usr \
+                  -DCMAKE_INSTALL_LIBDIR=lib \
+                  -DCMAKE_C_FLAGS="${CFLAGS_OPT} ${COMPAT_CFLAGS}" \
+                  -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
+                  -DEVENT__LIBRARY_TYPE=STATIC \
+                  -DEVENT__DISABLE_DEBUG_MODE=ON \
+                  -DEVENT__DISABLE_TESTS=ON \
+                  -DEVENT__DISABLE_REGRESS=ON \
+                  -DEVENT__DISABLE_SAMPLES=ON \
+                  -DEVENT__DISABLE_BENCHMARK=ON \
+                  -DOPENSSL_USE_STATIC_LIBS=ON
+                cmake --build /tmp/libevent/build -j"$(nproc)"
+                cmake --install /tmp/libevent/build
+              else
+                apk add --no-cache \
+                  zlib-dev zlib-static \
+                  libevent-dev libevent-static \
+                  openssl-dev openssl-libs-static
+              fi
+
+              # 3. 克隆并编译 xfrpc
+              git clone --depth 1 --branch "${XFRPC_TAG}" --recurse-submodules https://github.com/liudf0716/xfrpc.git /tmp/xfrpc
+              cd /tmp/xfrpc
+
+              # 修复原版 xfrpc 仅支持 IPv4 (AF_INET) 导致无法直连 IPv6 frps 的硬伤（全模式生效）
+              awk '
+                /^int is_valid_ip_address\(/ {
+                  print "int is_valid_ip_address(const char *ip_address)"
+                  print "{"
+                  print "\tif (!ip_address || !*ip_address) return 0;"
+                  print "\tchar buf[64];"
+                  print "\tsize_t len = strlen(ip_address);"
+                  print "\tif (ip_address[0] == '\''['\'' && len > 2 && ip_address[len - 1] == '\'']'\'' && len - 2 < sizeof(buf)) {"
+                  print "\t\tmemcpy(buf, ip_address + 1, len - 2);"
+                  print "\t\tbuf[len - 2] = '\''\\0'\'';"
+                  print "\t\tip_address = buf;"
+                  print "\t}"
+                  print "\tstruct in_addr a4;"
+                  print "\tstruct in6_addr a6;"
+                  print "\treturn inet_pton(AF_INET, ip_address, &a4) == 1 || inet_pton(AF_INET6, ip_address, &a6) == 1;"
+                  print "}"
+                  skip=1; next
+                }
+                skip && /^\}$/ { skip=0; next }
+                !skip { print }
+              ' utils.c > utils.c.tmp && mv utils.c.tmp utils.c
+
+              awk '
+                /if \(is_valid_ip_address\(name\)\) \{/ {
+                  print "\tif (is_valid_ip_address(name)) {"
+                  print "\t\tchar ipbuf[64];"
+                  print "\t\tconst char *ipstr = name;"
+                  print "\t\tsize_t ilen = strlen(name);"
+                  print "\t\tif (name[0] == '\''['\'' && ilen > 2 && name[ilen - 1] == '\'']'\'' && ilen - 2 < sizeof(ipbuf)) {"
+                  print "\t\t\tmemcpy(ipbuf, name + 1, ilen - 2);"
+                  print "\t\t\tipbuf[ilen - 2] = '\''\\0'\'';"
+                  print "\t\t\tipstr = ipbuf;"
+                  print "\t\t}"
+                  print "\t\tstruct sockaddr_storage ss;"
+                  print "\t\tmemset(&ss, 0, sizeof(ss));"
+                  print "\t\tint slen = 0;"
+                  print "\t\tstruct in_addr a4;"
+                  print "\t\tstruct in6_addr a6;"
+                  print "\t\tif (inet_pton(AF_INET, ipstr, &a4) == 1) {"
+                  print "\t\t\tstruct sockaddr_in *sin = (struct sockaddr_in *)&ss;"
+                  print "\t\t\tsin->sin_family = AF_INET;"
+                  print "\t\t\tsin->sin_addr = a4;"
+                  print "\t\t\tsin->sin_port = htons(port);"
+                  print "\t\t\tslen = (int)sizeof(*sin);"
+                  print "\t\t} else if (inet_pton(AF_INET6, ipstr, &a6) == 1) {"
+                  print "\t\t\tstruct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;"
+                  print "\t\t\tsin6->sin6_family = AF_INET6;"
+                  print "\t\t\tsin6->sin6_addr = a6;"
+                  print "\t\t\tsin6->sin6_port = htons(port);"
+                  print "\t\t\tslen = (int)sizeof(*sin6);"
+                  print "\t\t}"
+                  print "\t\tif (slen == 0 || bufferevent_socket_connect(bev, (struct sockaddr *)&ss, slen) < 0) {"
+                  print "\t\t\tdebug(LOG_ERR, \"Direct IP connection failed to %s:%d\", name, port);"
+                  print "\t\t\tbufferevent_free(bev);"
+                  print "\t\t\treturn NULL;"
+                  print "\t\t}"
+                  print "\t}"
+                  skip=1; next
+                }
+                skip && /^\t\}$/ { skip=0; next }
+                {
+                  if (!skip) {
+                    gsub(/AF_INET, name, port\)/, "AF_UNSPEC, name, port)")
+                    print
+                  }
+                }
+              ' control.c > control.c.tmp && mv control.c.tmp control.c
+
+              if [ "${XFRPC_TLS}" = "notls-hybrid" ] || [ "${XFRPC_TLS}" = "notls-static" ]; then
+                # 彻底移除 OpenSSL、zlib、mongoose、全部插件及未用协议（仅保留 TOML/INI + auth.token MD5 + TCP/TCPMux）
+                cat > ssl_compat.h << 'HDR_EOF'
+          #ifndef XFRPC_SSL_COMPAT_H
+          #define XFRPC_SSL_COMPAT_H
+          #include <stddef.h>
+          #include <stdint.h>
+          typedef struct mini_cfb_ctx EVP_CIPHER_CTX;
+          typedef void EVP_MD;
+          typedef void EVP_CIPHER;
+          const EVP_MD *EVP_sha1(void);
+          const EVP_CIPHER *EVP_aes_128_cfb(void);
+          int PKCS5_PBKDF2_HMAC(const char *pass, int passlen, const unsigned char *salt, int saltlen, int iter, const EVP_MD *digest, int keylen, unsigned char *out);
+          int RAND_bytes(unsigned char *buf, int num);
+          EVP_CIPHER_CTX *EVP_CIPHER_CTX_new(void);
+          void EVP_CIPHER_CTX_free(EVP_CIPHER_CTX *ctx);
+          int EVP_EncryptInit_ex(EVP_CIPHER_CTX *ctx, const EVP_CIPHER *type, void *impl, const unsigned char *key, const unsigned char *iv);
+          int EVP_EncryptUpdate(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl, const unsigned char *in, int inl);
+          int EVP_EncryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl);
+          int EVP_DecryptInit_ex(EVP_CIPHER_CTX *ctx, const EVP_CIPHER *type, void *impl, const unsigned char *key, const unsigned char *iv);
+          int EVP_DecryptUpdate(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl, const unsigned char *in, int inl);
+          int EVP_DecryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl);
+          #endif
+          HDR_EOF
+
+                sed -i '1i #include <unistd.h>' client.c
+                sed -i '/<openssl\//d; /<event2\/bufferevent_ssl.h>/d; /<zlib.h>/d' client.c tls.h plugins/https2http.h
+                sed -i '/#define XFRPC_TLS_H/a unsigned long ERR_get_error(void);\nvoid ERR_error_string_n(unsigned long e, char *buf, size_t len);' tls.h
+
+                awk '
+                  /if \(client->local_proxy_bev && ps->plugin &&/ { skip=1; next }
+                  skip && /^\t\} else \{/ { skip=0 }
+                  !skip { print }
+                ' client.c > client.c.tmp && mv client.c.tmp client.c
+
+                awk '
+                  /^static int calc_md5\(/ {
+                    print "extern int notls_md5(const uint8_t *data, size_t len, uint8_t digest[16]);"
+                    print "static int calc_md5(const uint8_t *data, int datalen, uint8_t *digest)"
+                    print "{"
+                    print "\tif (!data || !digest || datalen <= 0) return -1;"
+                    print "\treturn notls_md5(data, (size_t)datalen, digest);"
+                    print "}"
+                    skip=1; next
+                  }
+                  skip && /^\}$/ { skip=0; next }
+                  !skip { print }
+                ' msg.c > msg.c.tmp && mv msg.c.tmp msg.c
+
+                cat > notls_stubs.c << 'STUB_EOF'
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <event2/event.h>
+          #include <event2/bufferevent.h>
+          #include <event2/buffer.h>
+          #include "client.h"
+          #include "config.h"
+          #include "proxy.h"
+          #include "tls.h"
+          #include "crypto.h"
+          #include "crypto_stream.h"
+          #include "aead_stream.h"
+          #include "wire_v2.h"
+          #include "oidc_auth.h"
+          #include "ws_transport.h"
+          #include "health_check.h"
+          #include "zip.h"
+          #include "tcp_redir.h"
+          #include "visitor.h"
+          #include "xtcp_client.h"
+          #include "xtcp_visitor.h"
+          #include "nathole.h"
+          #include "quic_client_transport.h"
+          #include "plugins/https2http.h"
+          #include "plugins/std_plugins.h"
+          #include "plugins/httpd.h"
+          #include "plugins/telnetd.h"
+          #include "plugins/instaloader.h"
+          #include "plugins/youtubedl.h"
+          #include "vendor/snappy/snappy.h"
+
+          /* RFC 1321 MD5 for frp auth.token privilege_key */
+          static void md5_transform(uint32_t s[4], const uint8_t blk[64]) {
+              static const uint32_t k[64] = {
+                  0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+                  0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+                  0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+                  0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+                  0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+                  0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+                  0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+                  0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
+              };
+              static const uint8_t r[64] = {
+                  7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+                  5, 9,14,20,5, 9,14,20,5, 9,14,20,5, 9,14,20,
+                  4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+                  6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+              };
+              uint32_t m[16], a = s[0], b = s[1], c = s[2], d = s[3];
+              for (int i = 0; i < 16; i++)
+                  m[i] = (uint32_t)blk[i*4] | ((uint32_t)blk[i*4+1] << 8) |
+                         ((uint32_t)blk[i*4+2] << 16) | ((uint32_t)blk[i*4+3] << 24);
+              for (int i = 0; i < 64; i++) {
+                  uint32_t f, g;
+                  if (i < 16)      { f = (b & c) | ((~b) & d); g = (uint32_t)i; }
+                  else if (i < 32) { f = (d & b) | ((~d) & c); g = (uint32_t)(5*i + 1) & 15; }
+                  else if (i < 48) { f = b ^ c ^ d;            g = (uint32_t)(3*i + 5) & 15; }
+                  else             { f = c ^ (b | (~d));       g = (uint32_t)(7*i) & 15; }
+                  uint32_t tmp = d;
+                  d = c; c = b;
+                  uint32_t x = a + f + k[i] + m[g];
+                  b += (x << r[i]) | (x >> (32 - r[i]));
+                  a = tmp;
+              }
+              s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+          }
+
+          int notls_md5(const uint8_t *data, size_t len, uint8_t digest[16]) {
+              uint32_t s[4] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 };
+              uint8_t buf[64];
+              size_t i = 0;
+              while (i + 64 <= len) { md5_transform(s, data + i); i += 64; }
+              size_t rem = len - i;
+              memcpy(buf, data + i, rem);
+              buf[rem++] = 0x80;
+              if (rem > 56) {
+                  memset(buf + rem, 0, 64 - rem);
+                  md5_transform(s, buf);
+                  rem = 0;
+              }
+              memset(buf + rem, 0, 56 - rem);
+              uint64_t bits = (uint64_t)len * 8;
+              for (int j = 0; j < 8; j++) buf[56 + j] = (uint8_t)(bits >> (j * 8));
+              md5_transform(s, buf);
+              for (int j = 0; j < 4; j++) {
+                  digest[j*4]   = (uint8_t)(s[j]);
+                  digest[j*4+1] = (uint8_t)(s[j] >> 8);
+                  digest[j*4+2] = (uint8_t)(s[j] >> 16);
+                  digest[j*4+3] = (uint8_t)(s[j] >> 24);
+              }
+              return 0;
+          }
+
+          int tls_init(void) { return 0; }
+          struct bufferevent *tls_wrap_bev(struct event_base *b, struct bufferevent *bev) { (void)b; return bev; }
+          void tls_cleanup(void) {}
+          int tls_is_enabled(void) { return 0; }
+          void tls_log_errors(const char *ctx) { (void)ctx; }
+          int tls_load_certs_to_ctx(void *ctx) { (void)ctx; return -1; }
+          unsigned long ERR_get_error(void) { return 0; }
+          void ERR_error_string_n(unsigned long e, char *buf, size_t len) { (void)e; if (buf && len) buf[0] = '\0'; }
+
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include "ssl_compat.h"
+          /* Pure-C SHA-1 + PBKDF2-HMAC-SHA1 + AES-128-CFB128 for frp v1 control channel (zero OpenSSL) */
+          typedef struct { uint32_t h[5]; uint64_t len; uint8_t buf[64]; size_t idx; } mini_sha1_ctx;
+          static uint32_t rol32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+          static void sha1_blk(uint32_t h[5], const uint8_t b[64]) {
+              uint32_t w[80];
+              for (int i = 0; i < 16; i++)
+                  w[i] = ((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];
+              for (int i = 16; i < 80; i++) w[i] = rol32(w[i-3]^w[i-8]^w[i-14]^w[i-16], 1);
+              uint32_t a=h[0], bb=h[1], c=h[2], d=h[3], e=h[4];
+              for (int i = 0; i < 80; i++) {
+                  uint32_t f, k;
+                  if (i < 20)      { f = (bb & c) | ((~bb) & d); k = 0x5A827999; }
+                  else if (i < 40) { f = bb ^ c ^ d;             k = 0x6ED9EBA1; }
+                  else if (i < 60) { f = (bb & c) | (bb & d) | (c & d); k = 0x8F1BBCDC; }
+                  else             { f = bb ^ c ^ d;             k = 0xCA62C1D6; }
+                  uint32_t t = rol32(a, 5) + f + e + k + w[i];
+                  e = d; d = c; c = rol32(bb, 30); bb = a; a = t;
+              }
+              h[0]+=a; h[1]+=bb; h[2]+=c; h[3]+=d; h[4]+=e;
+          }
+          static void sha1_init(mini_sha1_ctx *c) {
+              c->h[0]=0x67452301; c->h[1]=0xEFCDAB89; c->h[2]=0x98BADCFE; c->h[3]=0x10325476; c->h[4]=0xC3D2E1F0;
+              c->len = 0; c->idx = 0;
+          }
+          static void sha1_upd(mini_sha1_ctx *c, const uint8_t *d, size_t n) {
+              c->len += n;
+              while (n--) {
+                  c->buf[c->idx++] = *d++;
+                  if (c->idx == 64) { sha1_blk(c->h, c->buf); c->idx = 0; }
+              }
+          }
+          static void sha1_fin(mini_sha1_ctx *c, uint8_t out[20]) {
+              uint64_t bits = c->len * 8;
+              c->buf[c->idx++] = 0x80;
+              if (c->idx > 56) { memset(c->buf + c->idx, 0, 64 - c->idx); sha1_blk(c->h, c->buf); c->idx = 0; }
+              memset(c->buf + c->idx, 0, 56 - c->idx);
+              for (int i = 0; i < 8; i++) c->buf[56 + i] = (uint8_t)(bits >> (56 - i*8));
+              sha1_blk(c->h, c->buf);
+              for (int i = 0; i < 5; i++) {
+                  out[i*4]   = (uint8_t)(c->h[i] >> 24); out[i*4+1] = (uint8_t)(c->h[i] >> 16);
+                  out[i*4+2] = (uint8_t)(c->h[i] >> 8);  out[i*4+3] = (uint8_t)(c->h[i]);
+              }
+          }
+          static void hmac_sha1(const uint8_t *k, size_t kl, const uint8_t *m, size_t ml, uint8_t out[20]) {
+              uint8_t kb[64], pad[64], inner[20];
+              memset(kb, 0, 64);
+              if (kl > 64) { mini_sha1_ctx c; sha1_init(&c); sha1_upd(&c, k, kl); sha1_fin(&c, kb); }
+              else memcpy(kb, k, kl);
+              for (int i = 0; i < 64; i++) pad[i] = kb[i] ^ 0x36;
+              mini_sha1_ctx c; sha1_init(&c); sha1_upd(&c, pad, 64); sha1_upd(&c, m, ml); sha1_fin(&c, inner);
+              for (int i = 0; i < 64; i++) pad[i] = kb[i] ^ 0x5c;
+              sha1_init(&c); sha1_upd(&c, pad, 64); sha1_upd(&c, inner, 20); sha1_fin(&c, out);
+          }
+          const EVP_MD *EVP_sha1(void) { return (const EVP_MD *)1; }
+          const EVP_CIPHER *EVP_aes_128_cfb(void) { return (const EVP_CIPHER *)1; }
+          int PKCS5_PBKDF2_HMAC(const char *pass, int passlen, const unsigned char *salt, int saltlen, int iter, const EVP_MD *digest, int keylen, unsigned char *out) {
+              (void)digest;
+              uint8_t sb[128], u[20], t[20];
+              if (!out || keylen <= 0 || keylen > 20 || saltlen < 0 || (size_t)saltlen + 4 > sizeof(sb)) return 0;
+              memcpy(sb, salt, (size_t)saltlen);
+              sb[saltlen]=0; sb[saltlen+1]=0; sb[saltlen+2]=0; sb[saltlen+3]=1;
+              hmac_sha1((const uint8_t *)pass, (size_t)passlen, sb, (size_t)saltlen + 4, u);
+              memcpy(t, u, 20);
+              for (int i = 1; i < iter; i++) {
+                  hmac_sha1((const uint8_t *)pass, (size_t)passlen, u, 20, u);
+                  for (int j = 0; j < 20; j++) t[j] ^= u[j];
+              }
+              memcpy(out, t, (size_t)keylen);
+              return 1;
+          }
+          int RAND_bytes(unsigned char *buf, int num) {
+              if (!buf || num <= 0) return 0;
+              int fd = open("/dev/urandom", O_RDONLY);
+              if (fd < 0) return 0;
+              int got = 0;
+              while (got < num) {
+                  ssize_t r = read(fd, buf + got, (size_t)(num - got));
+                  if (r <= 0) { close(fd); return 0; }
+                  got += (int)r;
+              }
+              close(fd);
+              return 1;
+          }
+          static const uint8_t aes_sbox[256] = {
+              0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+              0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+              0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+              0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+              0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+              0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+              0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+              0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+              0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+              0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+              0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+              0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+              0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+              0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+              0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+              0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+          };
+          static uint8_t aes_xt(uint8_t x) { return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0)); }
+          static void aes128_keyexp(const uint8_t key[16], uint8_t rk[176]) {
+              static const uint8_t rcon[10] = {1,2,4,8,16,32,64,128,27,54};
+              memcpy(rk, key, 16);
+              for (int i = 4; i < 44; i++) {
+                  uint8_t t[4]; memcpy(t, rk + (i - 1)*4, 4);
+                  if (i % 4 == 0) {
+                      uint8_t tmp = t[0]; t[0] = aes_sbox[t[1]] ^ rcon[i/4 - 1];
+                      t[1] = aes_sbox[t[2]]; t[2] = aes_sbox[t[3]]; t[3] = aes_sbox[tmp];
+                  }
+                  for (int j = 0; j < 4; j++) rk[i*4 + j] = rk[(i - 4)*4 + j] ^ t[j];
+              }
+          }
+          static void aes128_enc_blk(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16]) {
+              uint8_t s[16];
+              for (int i = 0; i < 16; i++) s[i] = in[i] ^ rk[i];
+              for (int r = 1; r <= 10; r++) {
+                  uint8_t t[16];
+                  for (int i = 0; i < 16; i++) t[i] = aes_sbox[s[i]];
+                  s[0]=t[0];  s[1]=t[5];  s[2]=t[10]; s[3]=t[15];
+                  s[4]=t[4];  s[5]=t[9];  s[6]=t[14]; s[7]=t[3];
+                  s[8]=t[8];  s[9]=t[13]; s[10]=t[2]; s[11]=t[7];
+                  s[12]=t[12];s[13]=t[1]; s[14]=t[6]; s[15]=t[11];
+                  if (r < 10) {
+                      for (int c = 0; c < 4; c++) {
+                          uint8_t *p = s + c*4, a0=p[0], a1=p[1], a2=p[2], a3=p[3], x=a0^a1^a2^a3;
+                          p[0] ^= x ^ aes_xt(a0^a1); p[1] ^= x ^ aes_xt(a1^a2);
+                          p[2] ^= x ^ aes_xt(a2^a3); p[3] ^= x ^ aes_xt(a3^a0);
+                      }
+                  }
+                  for (int i = 0; i < 16; i++) s[i] ^= rk[r*16 + i];
+              }
+              memcpy(out, s, 16);
+          }
+          struct mini_cfb_ctx { uint8_t rk[176], iv[16]; int num; };
+          static void cfb128_crypt(struct mini_cfb_ctx *c, const uint8_t *in, uint8_t *out, size_t len, int enc) {
+              int n = c->num;
+              for (size_t i = 0; i < len; i++) {
+                  if (n == 0) aes128_enc_blk(c->rk, c->iv, c->iv);
+                  if (enc) { uint8_t ct = in[i] ^ c->iv[n]; c->iv[n] = ct; out[i] = ct; }
+                  else     { uint8_t ct = in[i]; out[i] = ct ^ c->iv[n]; c->iv[n] = ct; }
+                  n = (n + 1) & 15;
+              }
+              c->num = n;
+          }
+          EVP_CIPHER_CTX *EVP_CIPHER_CTX_new(void) { return (EVP_CIPHER_CTX *)calloc(1, sizeof(struct mini_cfb_ctx)); }
+          void EVP_CIPHER_CTX_free(EVP_CIPHER_CTX *ctx) { free(ctx); }
+          int EVP_EncryptInit_ex(EVP_CIPHER_CTX *ctx, const EVP_CIPHER *type, void *impl, const unsigned char *key, const unsigned char *iv) {
+              (void)type; (void)impl;
+              if (!ctx || !key || !iv) return 0;
+              aes128_keyexp(key, ctx->rk); memcpy(ctx->iv, iv, 16); ctx->num = 0; return 1;
+          }
+          int EVP_DecryptInit_ex(EVP_CIPHER_CTX *ctx, const EVP_CIPHER *type, void *impl, const unsigned char *key, const unsigned char *iv) {
+              return EVP_EncryptInit_ex(ctx, type, impl, key, iv);
+          }
+          int EVP_EncryptUpdate(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl, const unsigned char *in, int inl) {
+              if (!ctx || !out || !outl || !in || inl < 0) return 0;
+              cfb128_crypt(ctx, in, out, (size_t)inl, 1); *outl = inl; return 1;
+          }
+          int EVP_DecryptUpdate(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl, const unsigned char *in, int inl) {
+              if (!ctx || !out || !outl || !in || inl < 0) return 0;
+              cfb128_crypt(ctx, in, out, (size_t)inl, 0); *outl = inl; return 1;
+          }
+          int EVP_EncryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl) { (void)ctx;(void)out; if (outl) *outl = 0; return 1; }
+          int EVP_DecryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, int *outl) { (void)ctx;(void)out; if (outl) *outl = 0; return 1; }
+
+          int crypto_derive_key(const char *t, uint8_t *k) { (void)t;(void)k; return -1; }
+          struct crypto_ctx *crypto_ctx_new_writer(const uint8_t *k) { (void)k; return NULL; }
+          struct crypto_ctx *crypto_ctx_new_reader(const uint8_t *k) { (void)k; return NULL; }
+          void crypto_ctx_free(struct crypto_ctx *c) { (void)c; }
+          int crypto_encrypt(struct crypto_ctx *c, uint8_t *d, size_t l) { (void)c;(void)d;(void)l; return -1; }
+          int crypto_decrypt(struct crypto_ctx *c, uint8_t *d, size_t l) { (void)c;(void)d;(void)l; return -1; }
+          int crypto_get_iv(struct crypto_ctx *c, uint8_t *iv) { (void)c;(void)iv; return -1; }
+          int crypto_set_iv(struct crypto_ctx *c, const uint8_t *iv) { (void)c;(void)iv; return -1; }
+          int crypto_writer_iv_sent(struct crypto_ctx *c) { (void)c; return 1; }
+          void crypto_writer_set_iv_sent(struct crypto_ctx *c) { (void)c; }
+          int crypto_reader_iv_received(struct crypto_ctx *c) { (void)c; return 1; }
+          void crypto_reader_set_iv_received(struct crypto_ctx *c) { (void)c; }
+          int xfrpc_compress(const uint8_t *i, size_t il, uint8_t *o, size_t *ol) { (void)i;(void)il;(void)o;(void)ol; return -1; }
+          int xfrpc_decompress(const uint8_t *i, size_t il, uint8_t *o, size_t os, size_t *ol) { (void)i;(void)il;(void)o;(void)os;(void)ol; return -1; }
+          int xfrpc_snappy_frame_encode(const uint8_t *i, size_t il, int *hs, struct evbuffer *d) { (void)i;(void)il;(void)hs;(void)d; return -1; }
+          int xfrpc_snappy_frame_decode(struct evbuffer *s, struct evbuffer *d) { (void)s;(void)d; return -1; }
+
+          int aead_writer_init(struct aead_writer *w, const uint8_t k[AEAD_KEY_SIZE]) { (void)w;(void)k; return -1; }
+          void aead_writer_free(struct aead_writer *w) { (void)w; }
+          int aead_writer_seal(struct aead_writer *w, const uint8_t *p, size_t pl, uint8_t **o, size_t *ol) { (void)w;(void)p;(void)pl;(void)o;(void)ol; return -1; }
+          int aead_reader_init(struct aead_reader *r, const uint8_t k[AEAD_KEY_SIZE]) { (void)r;(void)k; return -1; }
+          void aead_reader_free(struct aead_reader *r) { (void)r; }
+          int aead_reader_feed(struct aead_reader *r, const uint8_t *c, size_t cl) { (void)r;(void)c;(void)cl; return -1; }
+          int derive_v2_control_keys(const uint8_t *t, size_t tl, const uint8_t tr[32], const char *a, uint8_t c[AEAD_KEY_SIZE], uint8_t s[AEAD_KEY_SIZE]) { (void)t;(void)tl;(void)tr;(void)a;(void)c;(void)s; return -1; }
+
+          int wire_protocol_is_v2(void) { return 0; }
+          void wire_v2_reset(void) {}
+          int wire_v2_encode_frame(uint16_t t, const uint8_t *p, uint32_t pl, uint8_t **o, size_t *ol) { (void)t;(void)p;(void)pl;(void)o;(void)ol; return -1; }
+          int wire_v2_parse_frame(const uint8_t *b, size_t l, uint16_t *t, const uint8_t **p, uint32_t *pl) { (void)b;(void)l;(void)t;(void)p;(void)pl; return -1; }
+          int wire_v2_build_client_hello_json(const char *tr, int tls, int mux, uint8_t **j, size_t *jl) { (void)tr;(void)tls;(void)mux;(void)j;(void)jl; return -1; }
+          int wire_v2_parse_server_hello_json(const uint8_t *j, size_t jl, char *a, size_t as, char *e, size_t es) { (void)j;(void)jl;(void)a;(void)as;(void)e;(void)es; return -1; }
+          void wire_v2_hash_transcript(const uint8_t *c, size_t cl, const uint8_t *s, size_t sl, uint8_t o[32]) { (void)c;(void)cl;(void)s;(void)sl; memset(o, 0, 32); }
+          int wire_v2_encode_message(enum msg_type t, const char *j, size_t jl, uint8_t **o, size_t *ol) { (void)t;(void)j;(void)jl;(void)o;(void)ol; return -1; }
+          int wire_v2_payload_to_v1(const uint8_t *p, uint32_t pl, uint8_t **v, size_t *vl) { (void)p;(void)pl;(void)v;(void)vl; return -1; }
+
+          char *oidc_fetch_token(const char *u, const char *id, const char *s, const char *a, const char *sc, const char *ca, int sk) { (void)u;(void)id;(void)s;(void)a;(void)sc;(void)ca;(void)sk; return NULL; }
+          struct bufferevent *ws_wrap_bev(struct event_base *b, struct bufferevent *r, const char *h, int p, int w) { (void)b;(void)r;(void)h;(void)p;(void)w; return NULL; }
+          void health_check_start_all(struct event_base *b, health_check_cb_t cb, void *c) { (void)b;(void)cb;(void)c; }
+          void health_check_stop_all(void) {}
+          int health_check_is_healthy(const char *n) { (void)n; return 1; }
+          int health_check_count(void) { return 0; }
+          int deflate_write(uint8_t *s, int l, uint8_t **d, int *wl, int g) { (void)s;(void)l;(void)d;(void)wl;(void)g; return -1; }
+          int inflate_read(uint8_t *s, int l, uint8_t **d, int *rl, int g) { (void)s;(void)l;(void)d;(void)rl;(void)g; return -1; }
+          void start_tcp_redir_service(struct proxy_service *p) { (void)p; }
+
+          int parse_visitor_section(const char *s, const char *n, const char *v) { (void)s;(void)n;(void)v; return 1; }
+          void init_visitors(struct event_base *b) { (void)b; }
+          void free_all_visitor_confs(void) {}
+          void free_all_visitor_instances(void) {}
+          struct visitor_conf *get_all_visitor_confs(void) { return NULL; }
+          void handle_visitor_conn_resp(const char *r, struct proxy_client *p) { (void)r;(void)p; }
+          void visitor_fallback_connect(struct event_base *b, const char *n, evutil_socket_t fd) { (void)b;(void)n;(void)fd; }
+          void xtcp_client_run(struct event_base *b, struct proxy_client *c) { (void)b;(void)c; }
+          int xtcp_client_handle_nat_hole_resp(const char *j) { (void)j; return 0; }
+          void cleanup_xtcp_clients(void) {}
+          void xtcp_visitor_run(struct event_base *b, struct visitor_instance *v, struct bufferevent *u) { (void)b;(void)v;(void)u; }
+          void init_xtcp_visitors(struct event_base *b) { (void)b; }
+          void cleanup_xtcp_stun_cache(void) {}
+          void xtcp_handle_nat_hole_resp_msg(const char *j) { (void)j; }
+
+          int quic_connect_to_server(struct event_base *b, const char *s, int p, quic_handshake_cb cb, void *a) { (void)b;(void)s;(void)p;(void)cb;(void)a; return -1; }
+          int quic_transport_available(void) { return 0; }
+          struct bufferevent *quic_open_work_stream(struct event_base *b) { (void)b; return NULL; }
+          int quic_work_stream_send_initial(const void *d, size_t l) { (void)d;(void)l; return -1; }
+          void quic_transport_reset(void) {}
+
+          int https2http_init_service(struct proxy_service *p) { (void)p; return -1; }
+          void https2http_free_service(struct proxy_service *p) { (void)p; }
+          int https2http_setup(struct proxy_client *c) { (void)c; return -1; }
+          void https2http_ssl_read_cb(struct bufferevent *b, void *c) { (void)b;(void)c; }
+          void https2http_local_read_cb(struct bufferevent *b, void *c) { (void)b;(void)c; }
+          void https2http_ssl_event_cb(struct bufferevent *b, short w, void *c) { (void)b;(void)w;(void)c; }
+          void https2http_bridge_read_cb(struct bufferevent *b, void *c) { (void)b;(void)c; }
+          void https2http_bridge_write_cb(struct bufferevent *b, void *c) { (void)b;(void)c; }
+          int https2http_bridge_drain(struct proxy_client *c) { (void)c; return 0; }
+          void https2http_trigger_shutdown(struct proxy_client *c) { (void)c; }
+          void https2http_drain_bridge(struct proxy_client *c) { (void)c; }
+          int https2http_try_finish_close(struct proxy_client *c) { (void)c; return 1; }
+          void https2http_client_cleanup(struct proxy_client *c) { (void)c; }
+
+          int is_std_plugin_proxy(const struct proxy_service *p) { (void)p; return 0; }
+          int std_plugin_setup(struct proxy_client *c) { (void)c; return -1; }
+          void std_plugin_cleanup(struct proxy_client *c) { (void)c; }
+          void start_httpd_service(struct proxy_service *p) { (void)p; }
+          int simple_telnetd_start(uint16_t p) { (void)p; return -1; }
+          int start_instaloader_service(uint16_t p) { (void)p; return -1; }
+          int start_youtubedl_service(uint16_t p) { (void)p; return -1; }
+
+          void udp_proxy_c2s_cb(struct bufferevent *b, void *c) { (void)b;(void)c; }
+          void udp_proxy_s2c_cb(struct bufferevent *b, void *c) { (void)b;(void)c; }
+          void process_udp_rx_buf(struct proxy_client *c) { (void)c; }
+          void process_udp_decomp_buf(struct proxy_client *c) { (void)c; }
+          void init_udp_clean_timer(struct proxy_client *c) { (void)c; }
+          void handle_udp_packet(struct udp_packet *u, struct proxy_client *c) { (void)u;(void)c; }
+          void flush_udp_dns_pending(struct proxy_client *c) { (void)c; }
+          void clear_udp_dns_pending(struct proxy_client *c) { (void)c; }
+          void udp_deliver_tail_bytes(struct proxy_client *c, const uint8_t *d, size_t l) { (void)c;(void)d;(void)l; }
+          int resolve_local_addr(const char *ip, struct sockaddr_in *a) { (void)ip;(void)a; return -1; }
+          void clear_udp_sessions(struct proxy_client *c) { (void)c; }
+          int snappy_init_env(struct snappy_env *env) { (void)env; return -1; }
+          void snappy_free_env(struct snappy_env *env) { (void)env; }
+          size_t snappy_max_compressed_length(size_t source_len) { return source_len; }
+          bool snappy_uncompressed_length(const char *buf, size_t len, size_t *result) { (void)buf;(void)len; if (result) *result = 0; return false; }
+          int snappy_uncompress(const char *compressed, size_t n, char *uncompressed) { (void)compressed;(void)n;(void)uncompressed; return -1; }
+          int snappy_compress(struct snappy_env *env, const char *input, size_t input_length, char *compressed, size_t *compressed_length) { (void)env;(void)input;(void)input_length;(void)compressed;(void)compressed_length; return -1; }
+          STUB_EOF
+
+                if [ "${XFRPC_TLS}" = "notls-hybrid" ]; then
+                  # 半静态链接：仅静态链接 /usr/lib/libevent.a，动态复用路由器的 musl 与 libjson-c.so.5
+                  cat > CMakeLists.txt << 'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.5...3.27)
+          project(xfrp C)
+          include_directories(/usr/include ${CMAKE_SOURCE_DIR})
+          add_definitions(-D_GNU_SOURCE -Wall)
+          add_executable(xfrpc
+              main.c client.c config.c control.c ini.c toml_parser.c
+              vendor/tomlc17/tomlc17.c msg.c xfrpc.c debug.c commandline.c
+              utils.c common.c login.c crypto.c proxy.c proxy_tcp.c tcpmux.c notls_stubs.c
+          )
+          target_compile_options(xfrpc PRIVATE -Wno-stringop-truncation)
+          target_link_libraries(xfrpc PRIVATE /usr/lib/libevent.a json-c)
+          install(TARGETS xfrpc DESTINATION bin)
+          CMAKE_EOF
+
+                  cmake -B build \
+                    -DCMAKE_BUILD_TYPE=MinSizeRel \
+                    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                    -DCMAKE_C_FLAGS="${CFLAGS_OPT}" \
+                    -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
+                    -DCMAKE_EXE_LINKER_FLAGS="${CFLAGS_OPT} -static-libgcc -Wl,--as-needed -Wl,--gc-sections -Wl,--build-id=none ${PAGE_LDFLAGS} -Wl,-s"
+                else
+                  cat > CMakeLists.txt << 'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.5...3.27)
+          project(xfrp C)
+          set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+          set(BUILD_SHARED_LIBS OFF)
+          set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake/Modules/")
+          find_package(LibEvent REQUIRED)
+          find_package(JSON-C REQUIRED)
+          include_directories(${LIBEVENT_INCLUDE_DIR} ${JSON-C_INCLUDE_DIR} ${CMAKE_SOURCE_DIR})
+          add_definitions(-D_GNU_SOURCE -Wall)
+          add_executable(xfrpc
+              main.c client.c config.c control.c ini.c toml_parser.c
+              vendor/tomlc17/tomlc17.c msg.c xfrpc.c debug.c commandline.c
+              utils.c common.c login.c crypto.c proxy.c proxy_tcp.c tcpmux.c notls_stubs.c
+          )
+          target_compile_options(xfrpc PRIVATE -Wno-stringop-truncation)
+          target_link_libraries(xfrpc PRIVATE ${LIBEVENT_LIB} ${JSON-C_LIBRARIES} m pthread)
+          install(TARGETS xfrpc DESTINATION bin)
+          CMAKE_EOF
+
+                  cmake -B build \
+                    -DCMAKE_BUILD_TYPE=MinSizeRel \
+                    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                    -DCMAKE_C_FLAGS="${CFLAGS_OPT}" \
+                    -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
+                    -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
+                    -DCMAKE_EXE_LINKER_FLAGS="-static ${CFLAGS_OPT} -Wl,--gc-sections -Wl,--build-id=none ${PAGE_LDFLAGS} -Wl,-s"
+                fi
+              else
+                if [ "${XFRPC_TLS}" = "slim" ]; then
+                  awk '
+                    /^int https2http_init_service\(/ {
+                      print "int https2http_init_service(struct proxy_service *ps) { (void)ps; return -1; }"
+                      skip=1; next
+                    }
+                    skip && /^\}$/ { skip=0; next }
+                    !skip { print }
+                  ' plugins/https2http.c > plugins/https2http.c.tmp && mv plugins/https2http.c.tmp plugins/https2http.c
+                fi
+
+                sed -i "s/-O2/-Os/g; /-Werror/d" CMakeLists.txt
+                sed -i "/EXTERNAL_LIBS/,/)/ { /SSL_LIBRARIES/d; s/LIBEVENT_LIB}/LIBEVENT_LIB} \${SSL_LIBRARIES}/; }" CMakeLists.txt
+
+                cmake -B build \
+                  -DCMAKE_BUILD_TYPE=MinSizeRel \
+                  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+                  -DCMAKE_C_FLAGS="${CFLAGS_OPT}" \
+                  -DCMAKE_C_FLAGS_MINSIZEREL="-Os -DNDEBUG" \
+                  -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
+                  -DCMAKE_EXE_LINKER_FLAGS="-static ${CFLAGS_OPT} -Wl,--gc-sections -Wl,--build-id=none ${PAGE_LDFLAGS} -Wl,-s" \
+                  -DOPENSSL_USE_STATIC_LIBS=ON \
+                  -DUSE_WOLFSSL=OFF \
+                  -DENABLE_QUIC=OFF \
+                  -DBUILD_STATIC=ON \
+                  -DDEBUG=OFF
+              fi
+
+              cmake --build build -j"$(nproc)"
+
+              BIN=$(find build -maxdepth 3 -type f -name xfrpc -perm -100 | head -n 1)
+              test -n "${BIN}"
+              strip --strip-all --remove-section=.comment --remove-section=.note "${BIN}"
+
+              if [ "${XFRPC_TLS}" = "notls-hybrid" ]; then
+                echo "=== Dynamic dependencies (notls-hybrid) ==="
+                readelf -d "${BIN}" | grep NEEDED
+                ! readelf -d "${BIN}" | grep -Eq "libevent|libssl|libcrypto|libz|libgcc_s"
+              fi
+
+              # 在 musl 容器内直接采集版本号，兼容半静态与全静态模式
+              ("${BIN}" -v 2>&1 || true) | head -n 1 > /out/.ver_xfrpc
+              test -s /out/.ver_xfrpc
+
+              cp "${BIN}" /out/xfrpc
+              chmod 755 /out/xfrpc
+              chown "${HOST_UID}:${HOST_GID}" /out/xfrpc /out/.ver_xfrpc
+          DOCKER_EOF
+
+          file out/xfrpc
+          if [ "${XFRPC_TLS}" = "notls-hybrid" ]; then
+            file out/xfrpc | grep -Eq "dynamically linked"
+          else
+            file out/xfrpc | grep -Eq "statically linked|static-pie linked"
+          fi
 
       - name: Build cloudflared (arm64)
         run: |
           TAG=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/cloudflare/cloudflared/releases/latest | jq -r .tag_name)
+          VER=${TAG#v}
           echo "Building cloudflared ${TAG}..."
           git clone --depth 1 --branch "${TAG}" https://github.com/cloudflare/cloudflared.git
           cd cloudflared
           BUILD_DATE=$(date -u '+%Y-%m-%d-%H:%M UTC')
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOTOOLCHAIN=auto GOFIPS140=off \
-            go build -trimpath \
-            -ldflags="-s -w -buildid= -X 'main.Version=${TAG}' -X 'main.BuildTime=${BUILD_DATE}'" \
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0,crypto GOTOOLCHAIN=auto GOFIPS140=off \
+            go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -buildid= -X 'main.Version=${VER}' -X 'main.BuildTime=${BUILD_DATE}' -X 'github.com/cloudflare/cloudflared/cmd/cloudflared/updater.BuiltForPackageManager=ImmortalWrt'" \
             -o ../out/cloudflared ./cmd/cloudflared
 
-      - name: Compress with UPX
-        if: ${{ inputs.use_upx }}
+      - name: Verify Binaries & Optional UPX
         run: |
-          upx --best --lzma out/xray out/frpc out/cloudflared
+          mkdir -p meta
+          for f in xray frpc xfrpc cloudflared; do
+            ls -lh "out/$f" | awk '{print $5}' > "meta/raw_$f"
+          done
 
-      - name: Output Size Summary
+          # 原生 ARM64 环境直接运行校验可执行性与版本号（xfrpc 半静态版使用 musl 容器内采集的版本号）
+          ./out/xray version | sed -n '1p' > meta/ver_xray
+          ./out/frpc -v > meta/ver_frpc
+          if [ -s out/.ver_xfrpc ]; then
+            mv out/.ver_xfrpc meta/ver_xfrpc
+          else
+            (./out/xfrpc -v 2>&1 || true) | head -n 1 > meta/ver_xfrpc
+          fi
+          test -s meta/ver_xfrpc
+          ./out/cloudflared -v > meta/ver_cloudflared
+
+          if [ "${USE_UPX}" = "true" ]; then
+            upx --best --lzma out/xray out/frpc out/xfrpc out/cloudflared
+            upx -t out/xray out/frpc out/xfrpc out/cloudflared
+          fi
+
+      - name: Output Summary
         run: |
           {
-            echo "### 编译结果（UPX 压缩：\`${{ inputs.use_upx }}\`）"
+            echo "### 编译结果（Runner：\`ubuntu-24.04-arm\` ｜ UPX：\`${USE_UPX}\` ｜ xfrpc 模式：\`${XFRPC_TLS}\` ｜ 4K 对齐：\`${XFRPC_4K_PAGE}\`）"
             echo ""
-            echo "| 程序 | 最终体积 |"
-            echo "| :--- | :--- |"
-            for f in xray frpc cloudflared; do
-              SIZE=$(ls -lh "out/$f" | awk '{print $5}')
-              echo "| \`$f\` | **${SIZE}** |"
-            done
+            if [ "${USE_UPX}" = "true" ]; then
+              echo "| 程序 | 压缩前 | 最终体积 | 版本校验 |"
+              echo "| :--- | :--- | :--- | :--- |"
+              for f in xray frpc xfrpc cloudflared; do
+                echo "| \`$f\` | $(cat meta/raw_$f) | **$(ls -lh out/$f | awk '{print $5}')** | \`$(tr -d '\r\n' < meta/ver_$f)\` |"
+              done
+            else
+              echo "| 程序 | 最终体积 | 版本校验 |"
+              echo "| :--- | :--- | :--- |"
+              for f in xray frpc xfrpc cloudflared; do
+                echo "| \`$f\` | **$(cat meta/raw_$f)** | \`$(tr -d '\r\n' < meta/ver_$f)\` |"
+              done
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: arm64-binaries-${{ inputs.use_upx && 'upx' || 'no-upx' }}
+          name: arm64-binaries-${{ inputs.xfrpc_tls }}-${{ inputs.use_upx && 'upx' || 'no-upx' }}
           path: out/
+          if-no-files-found: error
